@@ -1,134 +1,114 @@
 #include <Arduino.h>
+#include <Wire.h>
 
 /*
-  Ocarina comando - Arduino Uno + Grove Base Shield
-  Toque capacitivo SEM resistencias (usa a pull-up interna).
-  Envia linhas "101111100011,0.62" a 9600 baud:
-    12 bits dos buracos (q w e r 2 y u i o 7 c n) + sopro de 0 a 1
+  Ocarina mando - Arduino Uno + MPR121 (sin libreria, solo Wire)
+  Envia por serie a 9600 baud lineas con el formato:
+      101111100011,1.00
+  = 12 bits (electrodos 0..11 = q w e r 2 y u i o 7 c n) + coma + 1.00 fijo
+  (el sitio suena mientras haya una combinacion valida de agujeros tapados)
 */
 
-#define DEBUG_RAW 0   // 1 = mostra valores brutos para calibrar (o site NAO funciona assim)
+#define DEBUG_RAW 0   // 1 = muestra valores para calibrar (el sitio NO funciona asi)
 
 const int NUM_HOLES = 12;
+uint8_t MPR_ADDR = 0x5A;           // si no responde se prueba 0x5B
 
-//                              q  w  e  r  2  y  u  i  o   7   c   n
-const int HOLE_PINS[NUM_HOLES] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
-const int SOUND_PIN = A3;
-
-// ---------- CALIBRACAO ----------
-const byte  TRIALS       = 40;    // repeticoes por leitura (mais = mais estavel)
-const byte  MAX_COUNT    = 100;   // limite de contagem por repeticao
-const long  TOUCH_MARGIN = 40;    // quanto acima do repouso conta como "tocado"
-const float BLOW_RANGE   = 200.0; // amplitude do microfone = sopro maximo (1.0)
+// ---------- CALIBRACION ----------
+const uint8_t TOUCH_THRESHOLD   = 12;    // mas bajo = mas sensible
+const uint8_t RELEASE_THRESHOLD = 6;     // menor que el de toque
 // --------------------------------
 
-volatile uint8_t* ddrReg[NUM_HOLES];
-volatile uint8_t* outReg[NUM_HOLES];
-volatile uint8_t* inReg[NUM_HOLES];
-uint8_t pinMask[NUM_HOLES];
-
-long baseline[NUM_HOLES];
-bool touched[NUM_HOLES];
-int  noiseFloor = 0;
-
-// Mede quanto tempo o fio demora a "carregar" via pull-up interna.
-// Com um dedo a tocar, demora mais, logo o valor sobe.
-long readTouch(int i) {
-  long total = 0;
-  for (byte t = 0; t < TRIALS; t++) {
-    // descarrega o fio (saida a LOW)
-    *outReg[i] &= ~pinMask[i];
-    *ddrReg[i] |= pinMask[i];
-    delayMicroseconds(10);
-
-    byte count = 0;
-    noInterrupts();
-    // passa a entrada com pull-up e conta ate ficar HIGH
-    *ddrReg[i] &= ~pinMask[i];
-    *outReg[i] |= pinMask[i];
-    while (!(*inReg[i] & pinMask[i]) && count < MAX_COUNT) count++;
-    interrupts();
-
-    total += count;
-  }
-  // deixa o fio descarregado
-  *outReg[i] &= ~pinMask[i];
-  *ddrReg[i] |= pinMask[i];
-  return total;
+void mprWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPR_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
 }
 
-int readSoundAmplitude() {
-  unsigned long start = millis();
-  int mn = 1023, mx = 0;
-  while (millis() - start < 10) {
-    int v = analogRead(SOUND_PIN);
-    if (v < mn) mn = v;
-    if (v > mx) mx = v;
-  }
-  return mx - mn;
+bool mprPresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
 }
 
-void calibrate() {
-  // NAO toques nos fios nem sopres durante este tempo
-  delay(1000);
-  const int ROUNDS = 20;
+uint16_t mprRead16(uint8_t reg) {
+  Wire.beginTransmission(MPR_ADDR);
+  Wire.write(reg);
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPR_ADDR, (uint8_t)2);
+  uint16_t lo = Wire.available() ? Wire.read() : 0;
+  uint16_t hi = Wire.available() ? Wire.read() : 0;
+  return (hi << 8) | lo;
+}
 
-  for (int i = 0; i < NUM_HOLES; i++) baseline[i] = 0;
+uint8_t mprRead8(uint8_t reg) {
+  Wire.beginTransmission(MPR_ADDR);
+  Wire.write(reg);
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPR_ADDR, (uint8_t)1);
+  return Wire.available() ? Wire.read() : 0;
+}
 
-  for (int r = 0; r < ROUNDS; r++) {
-    for (int i = 0; i < NUM_HOLES; i++) baseline[i] += readTouch(i);
-    int a = readSoundAmplitude();
-    if (a > noiseFloor) noiseFloor = a;
+void mprInit() {
+  mprWrite(0x80, 0x63);          // soft reset
+  delay(1);
+  mprWrite(0x5E, 0x00);          // modo parada para configurar
+
+  // Umbrales de toque/suelta para los 12 electrodos
+  for (uint8_t i = 0; i < 12; i++) {
+    mprWrite(0x41 + 2 * i, TOUCH_THRESHOLD);
+    mprWrite(0x42 + 2 * i, RELEASE_THRESHOLD);
   }
-  for (int i = 0; i < NUM_HOLES; i++) baseline[i] /= ROUNDS;
-  noiseFloor += 2;
+
+  // Filtros de linea base (valores tipicos de Adafruit)
+  mprWrite(0x2B, 0x01); mprWrite(0x2C, 0x01);
+  mprWrite(0x2D, 0x0E); mprWrite(0x2E, 0x00);
+  mprWrite(0x2F, 0x01); mprWrite(0x30, 0x05);
+  mprWrite(0x31, 0x01); mprWrite(0x32, 0x00);
+  mprWrite(0x33, 0x00); mprWrite(0x34, 0x00); mprWrite(0x35, 0x00);
+
+  mprWrite(0x5B, 0x00);          // debounce
+  mprWrite(0x5C, 0x10);          // config1: corriente de carga
+  mprWrite(0x5D, 0x20);          // config2
+
+  // Autoconfiguracion
+  mprWrite(0x7B, 0x0B);
+  mprWrite(0x7D, 200);
+  mprWrite(0x7E, 130);
+  mprWrite(0x7F, 180);
+
+  mprWrite(0x5E, 0x8F);          // activa 12 electrodos
 }
 
 void setup() {
-  Serial.begin(9600);
+  Serial.begin(9600);   // igual que baudRate en el sitio
+  Wire.begin();
 
-  for (int i = 0; i < NUM_HOLES; i++) {
-    uint8_t port = digitalPinToPort(HOLE_PINS[i]);
-    pinMask[i] = digitalPinToBitMask(HOLE_PINS[i]);
-    ddrReg[i]  = portModeRegister(port);
-    outReg[i]  = portOutputRegister(port);
-    inReg[i]   = portInputRegister(port);
-    touched[i] = false;
+  while (true) {
+    if (mprPresent(0x5A)) { MPR_ADDR = 0x5A; break; }
+    if (mprPresent(0x5B)) { MPR_ADDR = 0x5B; break; }
+    Serial.println("MPR121 no encontrado: revisa SDA/SCL/VCC/GND");
+    delay(1000);
   }
 
-  calibrate();
+  mprInit();
 }
 
 void loop() {
-  long raw[NUM_HOLES];
-
-  for (int i = 0; i < NUM_HOLES; i++) {
-    long v = readTouch(i);
-    raw[i] = v;
-
-    if (!touched[i] && v > baseline[i] + TOUCH_MARGIN) {
-      touched[i] = true;
-    } else if (touched[i] && v < baseline[i] + (TOUCH_MARGIN * 6) / 10) {
-      touched[i] = false;
-    }
-  }
-
-  int amp = readSoundAmplitude() - noiseFloor;
-  if (amp < 0) amp = 0;
-  float breath = amp / BLOW_RANGE;
-  if (breath > 1.0) breath = 1.0;
+  uint16_t t = mprRead16(0x00) & 0x0FFF;   // bit i = electrodo i tocado
 
 #if DEBUG_RAW
-  Serial.print("raw: ");
-  for (int i = 0; i < NUM_HOLES; i++) { Serial.print(raw[i]); Serial.print(' '); }
+  Serial.print("filtrado: ");
+  for (int i = 0; i < NUM_HOLES; i++) { Serial.print(mprRead16(0x04 + 2 * i)); Serial.print(' '); }
   Serial.print("| base: ");
-  for (int i = 0; i < NUM_HOLES; i++) { Serial.print(baseline[i]); Serial.print(' '); }
-  Serial.print("| sopro: ");
-  Serial.println(amp);
+  for (int i = 0; i < NUM_HOLES; i++) { Serial.print((uint16_t)mprRead8(0x1E + i) << 2); Serial.print(' '); }
+  Serial.print("| tocados: ");
+  for (int i = 0; i < NUM_HOLES; i++) Serial.print((t & (1 << i)) ? '1' : '0');
+  Serial.println();
   delay(100);
 #else
-  for (int i = 0; i < NUM_HOLES; i++) Serial.print(touched[i] ? '1' : '0');
-  Serial.print(',');
-  Serial.println(breath, 2);
+  for (int i = 0; i < NUM_HOLES; i++) Serial.print((t & (1 << i)) ? '1' : '0');
+  Serial.println(",1.00");
+  delay(20);
 #endif
 }
