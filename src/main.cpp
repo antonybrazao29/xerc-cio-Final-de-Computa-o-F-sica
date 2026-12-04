@@ -2,16 +2,17 @@
 #include <Wire.h>
 
 /*
-  Ocarina mando - Arduino Uno + MPR121 (sin libreria, solo Wire)
+  Ocarina mando - ESP8266 + MPR121 (sin libreria, solo Wire)
   Envia por serie a 9600 baud lineas con el formato:
       101111100011,1.00
   = 12 bits (electrodos 0..11 = q w e r 2 y u i o 7 c n) + coma + 1.00 fijo
-  (el sitio suena mientras haya una combinacion valida de agujeros tapados)
 */
 
 #define DEBUG_RAW 0   // 1 = muestra valores para calibrar (el sitio NO funciona asi)
 
 const int NUM_HOLES = 12;
+const int SDA_PIN = 4;             // D2
+const int SCL_PIN = 5;             // D1
 uint8_t MPR_ADDR = 0x5A;           // si no responde se prueba 0x5B
 
 // ---------- CALIBRACION ----------
@@ -82,7 +83,7 @@ void mprInit() {
 
 void setup() {
   Serial.begin(9600);   // igual que baudRate en el sitio
-  Wire.begin();
+  Wire.begin(SDA_PIN, SCL_PIN);
 
   while (true) {
     if (mprPresent(0x5A)) { MPR_ADDR = 0x5A; break; }
